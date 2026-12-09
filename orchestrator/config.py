@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     # その間キャッシュがホストメモリを圧迫してホスト全体がハングする事故があったため、
     # 同時に走るコピー本数自体を絞る（I/O帯域制限とは別の、同時実行数での制限）。
     VM_ROOTFS_COPY_CONCURRENCY: int = 2
+    # rootfsのwritableコピーをreflink（FICLONE）で作り、クローン元との差分のみ消費する
+    # ストレージにする。/data が XFS(reflink=1)/btrfs 等の場合に有効。非対応FSでは
+    # 自動的に通常コピーへフォールバックする。
+    VM_ROOTFS_REFLINK: bool = True
     # 起動待機中/起動中/rootfsコピー中の表示を更新するため、WebUIが環境状態を
     # ポーリングする間隔（秒）。index.htmlの環境一覧全体更新、project.htmlの
     # 起動中監視、navbar.htmlのAttack Machineナビポーリングで共通して使う。
