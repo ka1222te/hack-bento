@@ -5,6 +5,7 @@ import logging
 import ipaddress
 import os
 import re
+import shutil
 import signal
 import tempfile
 import time
@@ -530,6 +531,49 @@ def _free_bytes(path: str) -> int | None:
     return st.f_bavail * st.f_frsize
 
 
+_FICLONE = 0x40049409  # linux/fs.h: _IOW(0x94, 9, int)
+
+
+def _try_reflink(src: str, dst: str) -> bool:
+    """FICLONE ioctl で src のエクステントを共有する dst を作る（差分ストレージ）。
+
+    Firecracker は raw ブロックデバイスしか扱えず qcow2 のバッキングファイルは使えない
+    ため、ファイルシステム側のCoW（XFS reflink / btrfs 等）でクローン元との差分のみを
+    消費するコピーを作る。ほぼ瞬時に完了し、VMが書き込んだブロックだけが新規に消費される。
+    非対応FS・別FS間・設定で無効化されている場合は False を返し、呼び出し元は通常コピーに
+    フォールバックする。
+    """
+    if not settings.VM_ROOTFS_REFLINK:
+        return False
+    import fcntl
+    try:
+        with open(src, "rb") as fs, open(dst, "wb") as fd:
+            fcntl.ioctl(fd.fileno(), _FICLONE, fs.fileno())
+        shutil.copystat(src, dst)
+        return True
+    except OSError as e:
+        logger.info(f"reflink 不可のため通常コピーにフォールバックします: {e}")
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        return False
+
+
+def _reflink_supported(src: str, dst_dir: str) -> bool:
+    """src と dst_dir の間で reflink が使えるかを、小さな試験ファイルで事前確認する。"""
+    if not settings.VM_ROOTFS_REFLINK:
+        return False
+    probe = os.path.join(dst_dir, f".reflink-probe-{uuid.uuid4().hex}")
+    try:
+        return _try_reflink(src, probe)
+    finally:
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+
+
 def _select_rootfs_copy_dir(rootfs_path: str) -> str:
     """rootfs の writable コピー先ディレクトリ（FC_ROOTFS_DIR）の空き容量を確認する。
 
@@ -543,6 +587,11 @@ def _select_rootfs_copy_dir(rootfs_path: str) -> str:
 
     margin = 512 * 1024 * 1024  # 512MiB の余裕
     os.makedirs(FC_ROOTFS_DIR, exist_ok=True)
+    if _reflink_supported(rootfs_path, FC_ROOTFS_DIR):
+        # クローン元との差分のみ消費するため、元サイズ分の空きは不要（マージンのみ確認）
+        free = _free_bytes(FC_ROOTFS_DIR)
+        if free is None or free >= margin:
+            return FC_ROOTFS_DIR
     free = _free_bytes(FC_ROOTFS_DIR)
     if free is None or free >= need + margin:
         return FC_ROOTFS_DIR
@@ -586,6 +635,9 @@ def _copy_rootfs_io_limited(src: str, dst: str, env_id: int | None = None) -> No
     「rootfsコピー中」表示に使われる。
     """
     import subprocess
+    if _try_reflink(src, dst):
+        logger.info(f"rootfs を reflink でクローンしました（差分ストレージ）: {dst}")
+        return
     io_cgroup = _get_shared_copy_cgroup()
     try:
         total_bytes = os.path.getsize(src)
